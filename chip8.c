@@ -295,6 +295,16 @@ void update_screen(const sdl_t sdl,const config_t config, const chip8_t chip8) {
             *chip8->stack_ptr++ = chip8->PC;
             chip8->PC = chip8->inst.NNN;
             break;
+        case 0x03:
+            //0x3XNN: check if Vx == NN, if so skip the next instruction
+            printf("check if V%X (0x%02X) == NN (0x%02X), skip next instruction if true\n", 
+                    chip8->inst.X, chip8->V[chip8->inst.X], chip8->inst.NN);     //skip next opcode/instruction
+            break;
+        case 0x04:
+            //0x4XNN: check if Vx != NN, if so skip the next instruction
+            printf("check if V%X (0x%02X) != NN (0x%02X), skip next instruction if true\n", 
+                    chip8->inst.X, chip8->V[chip8->inst.X], chip8->inst.NN);     //skip next opcode/instruction
+            break;
         case 0x06:
             //0x06XNN: set register Vx to NN
             printf("set register V%X = NN (0x%02X)\n", chip8->inst.X, chip8->inst.NN);
@@ -353,6 +363,8 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
                 //so that the next opcode will be gotten from that adddress
                 chip8->PC = *--chip8->stack_ptr;
 
+            } else {
+                //unimplemented/invalid opcode, may be 0xNNN for calling machine code routine for RCA1802
             }
             break;
         case 0x01:
@@ -366,6 +378,30 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
             //is gotten from there
             *chip8->stack_ptr++ = chip8->PC;
             chip8->PC = chip8->inst.NNN;
+            break;
+        case 0x03:
+            //0x3XNN: check if Vx == NN, if so skip the next instruction
+            if (chip8->V[chip8->inst.X] == chip8->inst.NN) {
+                //skip next opcode/instruction
+                chip8->PC += 2;
+            }
+            break;
+        case 0x04:
+            //0x4XNN: check if Vx != NN, if so skip the next instruction
+            if (chip8->V[chip8->inst.X] != chip8->inst.NN) {
+                //skip next opcode/instruction
+                chip8->PC += 2;
+            }
+            break;
+        case 0x05:
+            //0x5XY0: check if Vx == Vy
+            if (chip8->inst.N != 0) {
+                break;  //wrong opcode
+            }
+            if (chip8->V[chip8->inst.X] == chip8->V[chip8->inst.Y]) {
+                //skip next opcode/instruction
+                chip8->PC += 2;
+            }
             break;
         case 0x06:
             //0x06XNN: set register Vx to NN
