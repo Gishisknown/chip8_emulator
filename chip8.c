@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
+#include <time.h>
 
 #include <SDL3/SDL.h>
 
@@ -51,8 +53,8 @@ typedef struct {
     emulator_state_t state;
     uint8_t ram[0x1000];    //4096 bytes of memory in the chip-8
     bool display[64*32];    //emulate original chip8 pixels
-    uint16_t stack[12];     //subroutine stack
-    uint16_t *stack_ptr; 
+    uint16_t stack[16];     //subroutine stack
+    uint8_t stack_depth;
     uint8_t V[16];          //data registers V0-VF
     uint16_t I;             //index register
     uint16_t PC;            //program counter
@@ -61,7 +63,12 @@ typedef struct {
     bool keypad[16];        //hexadecimal keypad 0x0-0xF
     const char *rom_name;   //currently running ROM
     instruction_t inst;     //currently executing instruction
+    uint8_t wait_register;
+    bool waiting_for_key;
+    bool draw_pending;
 } chip8_t;
+
+static const uint8_t keymap[16] = { SDLK_X, SDLK_1, SDLK_2, SDLK_3, SDLK_Q, SDLK_W, SDLK_E, SDLK_A, SDLK_S, SDLK_D, SDLK_Z, SDLK_C, SDLK_4, SDLK_R, SDLK_F, SDLK_V };
 
 //initialize SDL
 bool init_sdl(sdl_t *sdl, const config_t config) {
@@ -129,7 +136,7 @@ bool init_chip8(chip8_t *chip8, const char rom_name[]) {
         0xF0, 0x80, 0xF0, 0x80, 0x80,  // F
     };
     //load font
-    memcpy(&chip8->ram[0], font, sizeof(font));
+    memcpy(&chip8->ram[0x50], font, sizeof(font));
 
     //open ROM file
     FILE *rom = fopen(rom_name, "rb");
@@ -139,13 +146,16 @@ bool init_chip8(chip8_t *chip8, const char rom_name[]) {
     }
 
     //get/check ROM size
-    fseek(rom, 0, SEEK_END);
-    const size_t rom_size = ftell(rom);
+    if (fseek(rom, 0, SEEK_END) != 0) { fclose(rom); return false; }
+    const long rom_length = ftell(rom);
+    if (rom_length < 0) { fclose(rom); return false; }
+    const size_t rom_size = (size_t)rom_length;
     const size_t max_size = sizeof chip8->ram - entry_point;
     rewind(rom);
     
     if (rom_size > max_size) {
         SDL_Log("ROM file %s is too big, ROM size: %llu, Max size allowed: %llu", rom_name, (unsigned long long)rom_size, (unsigned long long)max_size);
+        fclose(rom);
         return false;
     }
 
@@ -161,7 +171,7 @@ bool init_chip8(chip8_t *chip8, const char rom_name[]) {
     chip8->state = RUNNING;     //default machine state to on/running
     chip8->PC = entry_point;    //start program counter at ROM entry point
     chip8->rom_name = rom_name;
-    chip8->stack_ptr = &chip8->stack[0];
+    chip8->draw_pending = true;
 
     return true;    // success
 }
@@ -202,10 +212,12 @@ void handle_input(chip8_t *chip8) {
                         }
                         return;
                     default:
+                        for (uint8_t k = 0; k < 16; ++k) if (event.key.key == keymap[k]) chip8->keypad[k] = true;
                         break;
                 }
                 break;
             case SDL_EVENT_KEY_UP:
+                for (uint8_t k = 0; k < 16; ++k) if (event.key.key == keymap[k]) chip8->keypad[k] = false;
                 break;
             default:
                 break;
@@ -239,7 +251,7 @@ void update_screen(const sdl_t sdl,const config_t config, const chip8_t chip8) {
     const uint8_t fg_a = (config.fg_color >> 0) & 0xFF;
 
     //loop through display pixels, draw a rectangle per pixel to the SDL window
-    for (uint32_t i = 0; i < sizeof chip8.display; i++) {
+    for (uint32_t i = 0; i < 64u * 32u; i++) {
         //translate 1d i value into 2d x,y coordinates
         //x = i % window width
         //y = i / window width
@@ -278,7 +290,7 @@ void update_screen(const sdl_t sdl,const config_t config, const chip8_t chip8) {
                 //0x00EE: return from subroutine
                 //set program counter to last address on the subroutine stack (pop)
                 //so that the next opcode will be gotten from that adddress
-                printf("return from subroutine to address 0x%04X\n", *(chip8->stack_ptr-1));
+                printf("return from subroutine\n");
             } else {
                 printf("unimplemented opcode\n");
             }
@@ -292,8 +304,7 @@ void update_screen(const sdl_t sdl,const config_t config, const chip8_t chip8) {
             //store current address to return to on subroutine stack (push)
             //and set program counter to subroutine address so that the next opcode
             //is gotten from there
-            *chip8->stack_ptr++ = chip8->PC;
-            chip8->PC = chip8->inst.NNN;
+            printf("call subroutine at 0x%03X\n", chip8->inst.NNN);
             break;
         case 0x03:
             //0x3XNN: check if Vx == NN, if so skip the next instruction
@@ -335,6 +346,12 @@ void update_screen(const sdl_t sdl,const config_t config, const chip8_t chip8) {
 
 //emulate 1 chip-8 instruction
 void emulate_instruction(chip8_t *chip8, const config_t config) {
+    (void)config;
+    if (chip8->waiting_for_key) {
+        for (uint8_t k = 0; k < 16; ++k) if (chip8->keypad[k]) { chip8->V[chip8->wait_register] = k; chip8->waiting_for_key = false; break; }
+        if (chip8->waiting_for_key) return;
+    }
+    if (chip8->PC > 0xFFE) { chip8->state = QUIT; return; }
     //get next opcode from ram
     chip8->inst.opcode = (chip8->ram[chip8->PC] << 8 | chip8->ram[chip8->PC+1]);
     chip8->PC += 2;     //pre-increment program counter for next opcode
@@ -356,12 +373,14 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
             if (chip8->inst.NN == 0xE0) {
                 //0x00E0: clear the screen
                 memset(&chip8->display[0], false, sizeof chip8->display);
+                chip8->draw_pending = true;
 
             } else if (chip8->inst.NN == 0xEE) {
                 //0x00EE: return from subroutine
                 //set program counter to last address on the subroutine stack (pop)
                 //so that the next opcode will be gotten from that adddress
-                chip8->PC = *--chip8->stack_ptr;
+                if (chip8->stack_depth == 0) { chip8->state = QUIT; break; }
+                chip8->PC = chip8->stack[--chip8->stack_depth];
 
             } else {
                 //unimplemented/invalid opcode, may be 0xNNN for calling machine code routine for RCA1802
@@ -376,7 +395,8 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
             //store current address to return to on subroutine stack (push)
             //and set program counter to subroutine address so that the next opcode
             //is gotten from there
-            *chip8->stack_ptr++ = chip8->PC;
+            if (chip8->stack_depth >= 16) { chip8->state = QUIT; break; }
+            chip8->stack[chip8->stack_depth++] = chip8->PC;
             chip8->PC = chip8->inst.NNN;
             break;
         case 0x03:
@@ -403,6 +423,25 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
                 chip8->PC += 2;
             }
             break;
+        case 0x08:
+            switch (chip8->inst.N) {
+                case 0: chip8->V[chip8->inst.X] = chip8->V[chip8->inst.Y]; break;
+                case 1: chip8->V[chip8->inst.X] |= chip8->V[chip8->inst.Y]; chip8->V[15] = 0; break;
+                case 2: chip8->V[chip8->inst.X] &= chip8->V[chip8->inst.Y]; chip8->V[15] = 0; break;
+                case 3: chip8->V[chip8->inst.X] ^= chip8->V[chip8->inst.Y]; chip8->V[15] = 0; break;
+                case 4: { uint16_t sum = chip8->V[chip8->inst.X] + chip8->V[chip8->inst.Y]; chip8->V[15] = sum > 255; chip8->V[chip8->inst.X] = (uint8_t)sum; break; }
+                case 5: { uint8_t x = chip8->V[chip8->inst.X], y = chip8->V[chip8->inst.Y]; chip8->V[15] = x >= y; chip8->V[chip8->inst.X] = x-y; break; }
+                case 6: { uint8_t x = chip8->V[chip8->inst.X]; chip8->V[15] = x & 1; chip8->V[chip8->inst.X] = x >> 1; break; }
+                case 7: { uint8_t x = chip8->V[chip8->inst.X], y = chip8->V[chip8->inst.Y]; chip8->V[15] = y >= x; chip8->V[chip8->inst.X] = y-x; break; }
+                case 0xE: { uint8_t x = chip8->V[chip8->inst.X]; chip8->V[15] = x >> 7; chip8->V[chip8->inst.X] = x << 1; break; }
+                default: break;
+            }
+            break;
+        case 0x09:
+            if (chip8->inst.N == 0 && chip8->V[chip8->inst.X] != chip8->V[chip8->inst.Y]) chip8->PC += 2;
+            break;
+        case 0x0B: chip8->PC = chip8->inst.NNN + chip8->V[0]; break;
+        case 0x0C: chip8->V[chip8->inst.X] = (uint8_t)(rand() & chip8->inst.NN); break;
         case 0x06:
             //0x06XNN: set register Vx to NN
             chip8->V[chip8->inst.X] = chip8->inst.NN;
@@ -415,12 +454,12 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
             //0xANNN: set index register I to NNN
             chip8->I = chip8->inst.NNN;
             break;
-        case 0x0D:
+        case 0x0D: {
             //0xDXYN: draw sprite at (Vx, Vy) with a width of 8 and a height of N, read from memory location I
             // Screen pixels are XOR'd with sprite bits, 
             // VF (carry flag) is set if any screen pixels are set off, useful for collision detection
-            uint8_t X_coord = chip8->V[chip8->inst.X] % config.window_width;
-            uint8_t Y_coord = chip8->V[chip8->inst.Y] % config.window_height;
+            uint8_t X_coord = chip8->V[chip8->inst.X] % 64;
+            uint8_t Y_coord = chip8->V[chip8->inst.Y] % 32;
             const uint8_t original_X = X_coord; //original X value
 
             chip8->V[0xF] = 0;   //initialize carry flag to 0
@@ -428,6 +467,7 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
             //loop over all N rows of the sprite
             for (uint8_t i = 0; i < chip8->inst.N; i++) {
                 //get next byte/row of sprite data
+                if (chip8->I + i >= sizeof chip8->ram) break;
                 const uint8_t sprite_data = chip8->ram[chip8->I + i];
                 X_coord = original_X;   //reset x for next row to draw
 
@@ -444,15 +484,31 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
                     *pixel ^= sprite_bit;
 
                     //stop drawing if right edge of screen is hit
-                    if (++X_coord >= config.window_width) {
-                        break;
-                    }
+                    X_coord = (X_coord + 1) % 64;
                 }
                 //stop drawing entire sprite if bottom edge of screen is hit
-                if (++Y_coord >= config.window_height) {
-                    break;
-                }
+                Y_coord = (Y_coord + 1) % 32;
 
+            }
+            chip8->draw_pending = true;
+            break;
+        }
+        case 0x0E:
+            if (chip8->inst.NN == 0x9E && chip8->keypad[chip8->V[chip8->inst.X] & 0xF]) chip8->PC += 2;
+            else if (chip8->inst.NN == 0xA1 && !chip8->keypad[chip8->V[chip8->inst.X] & 0xF]) chip8->PC += 2;
+            break;
+        case 0x0F:
+            switch (chip8->inst.NN) {
+                case 0x07: chip8->V[chip8->inst.X] = chip8->delay_timer; break;
+                case 0x0A: chip8->waiting_for_key = true; chip8->wait_register = chip8->inst.X; return;
+                case 0x15: chip8->delay_timer = chip8->V[chip8->inst.X]; break;
+                case 0x18: chip8->sound_timer = chip8->V[chip8->inst.X]; break;
+                case 0x1E: chip8->I += chip8->V[chip8->inst.X]; break;
+                case 0x29: chip8->I = 0x50 + (chip8->V[chip8->inst.X] & 0xF) * 5; break;
+                case 0x33: chip8->ram[chip8->I] = chip8->V[chip8->inst.X]/100; chip8->ram[chip8->I+1] = (chip8->V[chip8->inst.X]/10)%10; chip8->ram[chip8->I+2] = chip8->V[chip8->inst.X]%10; break;
+                case 0x55: for (uint8_t i=0;i<=chip8->inst.X && chip8->I+i<sizeof chip8->ram;i++) chip8->ram[chip8->I+i]=chip8->V[i]; break;
+                case 0x65: for (uint8_t i=0;i<=chip8->inst.X && chip8->I+i<sizeof chip8->ram;i++) chip8->V[i]=chip8->ram[chip8->I+i]; break;
+                default: break;
             }
             break;
         default:
@@ -463,7 +519,7 @@ void emulate_instruction(chip8_t *chip8, const config_t config) {
 int main(int argc, char **argv) {
     //default usage message for args
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <rom_name>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <rom_name> [scale]\n", argv[0]);
         exit(EXIT_FAILURE);
     }
     //initialize emulator config
@@ -471,10 +527,17 @@ int main(int argc, char **argv) {
     if (!set_config_from_args(&config, argc, argv)) {
         exit(EXIT_FAILURE);
     }
+    if (argc > 2) {
+        char *end = NULL;
+        unsigned long scale = strtoul(argv[2], &end, 10);
+        if (!end || *end || scale < 1 || scale > 64) { fprintf(stderr, "Scale must be between 1 and 64\n"); return EXIT_FAILURE; }
+        config.scale_factor = (uint32_t)scale;
+    }
 
     //initialize SDL
     sdl_t sdl = {0};
     if(!init_sdl(&sdl, config)) {
+        final_cleanup(sdl);
         exit(EXIT_FAILURE);
     }
 
@@ -482,6 +545,7 @@ int main(int argc, char **argv) {
     chip8_t chip8 = {0};
     const char *rom_name = argv[1];
     if (!init_chip8(&chip8, rom_name)) {
+        final_cleanup(sdl);
         exit(EXIT_FAILURE);
     }
 
@@ -489,6 +553,9 @@ int main(int argc, char **argv) {
     clear_screen(sdl, config);
     
     //main emulator loop
+    uint64_t last_timer_tick = SDL_GetTicks();
+    uint64_t timer_fraction = 0;
+    uint64_t last_frame = 0;
     while (chip8.state != QUIT) {
         handle_input(&chip8);
 
@@ -496,12 +563,22 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        emulate_instruction(&chip8, config);
-
-        //delay for about 60hz/60fps (16.67 ms)
-        SDL_Delay(16);
-
-        update_screen(sdl, config, chip8);
+        // Run instructions independently from the 60 Hz timers.
+        for (unsigned i = 0; i < 10 && chip8.state == RUNNING; ++i) emulate_instruction(&chip8, config);
+        const uint64_t now = SDL_GetTicks();
+        timer_fraction += (now - last_timer_tick) * 60;
+        last_timer_tick = now;
+        while (timer_fraction >= 1000) {
+            if (chip8.delay_timer) --chip8.delay_timer;
+            if (chip8.sound_timer) --chip8.sound_timer;
+            timer_fraction -= 1000;
+        }
+        if (chip8.draw_pending || now - last_frame >= 1000 / 60) {
+            update_screen(sdl, config, chip8);
+            chip8.draw_pending = false;
+            last_frame = now;
+        }
+        SDL_Delay(1);
     }
 
     //final cleanup
